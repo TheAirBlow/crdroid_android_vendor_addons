@@ -40,13 +40,16 @@ public class SettingsSpoofRepository {
         ContentObserver observer = new ContentObserver(mBgHandler) {
             @Override
             public void onChange(boolean selfChange) {
-                reload();
+                JSONObject config = SandboxConfigStorage.readExternalConfig(mContentResolver);
+                if (config != null) {
+                    reload(config);
+                }
             }
         };
         mContentResolver.registerContentObserver(
                 Settings.Secure.getUriFor(SandboxConfigStorage.SETTING_SANDBOX_CONFIG),
                 false, observer, UserHandle.USER_ALL);
-        reload();
+        reload(SandboxConfigStorage.readConfig(mContentResolver));
     }
 
     public static String toKey(String packageName, int userId) {
@@ -97,8 +100,7 @@ public class SettingsSpoofRepository {
         return new ArrayList<>(settings);
     }
 
-    private void reload() {
-        JSONObject config = SandboxConfigStorage.readConfig(mContentResolver);
+    private void reload(JSONObject config) {
         JSONObject mapObj = config.optJSONObject(KEY_SPOOF_SETTINGS_MAP);
         if (mapObj == null) {
             mSpoofSettingsMap.clear();

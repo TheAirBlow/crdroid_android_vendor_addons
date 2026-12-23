@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.cos
@@ -38,23 +39,26 @@ fun PinInputDisplay(
     hasError: Boolean = false,
     displayModifier: Modifier = Modifier
 ) {
+    // Long PINs get smaller, tighter slots so up to 16 fit on a phone.
+    val compact = maxDigits > 8
     Row(
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 20.dp),
         verticalAlignment = Alignment.CenterVertically,
         modifier = displayModifier
     ) {
         repeat(maxDigits) { index ->
-            RenderSlot(index, pinLength, hasError)
+            RenderSlot(index, pinLength, hasError, if (compact) 16.dp else 24.dp)
         }
     }
 }
 
 @Composable
-private fun RenderSlot(index: Int, pinLength: Int, hasError: Boolean) {
+private fun RenderSlot(index: Int, pinLength: Int, hasError: Boolean, size: Dp) {
     PinTransformingSlot(
         slotIndex = index,
         isFilled = index < pinLength,
-        isError = hasError
+        isError = hasError,
+        slotSize = size
     )
 }
 
@@ -63,7 +67,8 @@ fun PinTransformingSlot(
     slotIndex: Int,
     isFilled: Boolean,
     isError: Boolean,
-    slotModifier: Modifier = Modifier
+    slotModifier: Modifier = Modifier,
+    slotSize: Dp = 24.dp
 ) {
     val morphProgress = remember { Animatable(if (isFilled) 1f else 0f) }
     val scaleAnim = remember { Animatable(if (isFilled) 1f else 0.8f) }
@@ -91,7 +96,7 @@ fun PinTransformingSlot(
 
     Box(
         modifier = slotModifier
-            .size(24.dp)
+            .size(slotSize)
             .clipToBounds()
             .graphicsLayer {
                 scaleX = scaleAnim.value
@@ -100,7 +105,7 @@ fun PinTransformingSlot(
             },
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.size(24.dp)) {
+        Canvas(modifier = Modifier.size(slotSize)) {
             val origin = Offset(size.width / 2f, size.height / 2f)
             val radius = size.width / 2.4f
 

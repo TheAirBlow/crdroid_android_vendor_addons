@@ -3,6 +3,7 @@ package com.android.server.wm.sandbox.applock;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.database.ContentObserver;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.UserHandle;
 import android.provider.Settings;
@@ -24,6 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class AppLockRepository {
     private static final String KEY_LOCKED_PKGS = "locked_pkgs";
+    private static final String KEY_NOTIF_LOCKED_PKGS = "notif_locked_pkgs";
 
     public static final String SETTING_LOCK_BEHAVIOR = "sandbox_locked_app_behavior";
     public static final String SETTING_LOCK_TIMEOUT = "sandbox_locked_app_timeout";
@@ -37,6 +39,8 @@ public class AppLockRepository {
     private final ContentResolver mContentResolver;
     private final Handler mBgHandler;
     private final Set<String> mLockedPackages = ConcurrentHashMap.newKeySet();
+    // Locked apps whose notifications are also hidden until the app is unlocked.
+    private final Set<String> mNotifLockedPackages = ConcurrentHashMap.newKeySet();
 
     private volatile int mLockBehavior = LOCK_BEHAVIOR_ON_LEAVE;
     private volatile int mLockTimeout = 30;
@@ -48,15 +52,21 @@ public class AppLockRepository {
     }
 
     public void init() {
+        final Uri configUri = Settings.Secure.getUriFor(SandboxConfigStorage.SETTING_SANDBOX_CONFIG);
         ContentObserver observer = new ContentObserver(mBgHandler) {
             @Override
-            public void onChange(boolean selfChange) {
-                reload();
+            public void onChange(boolean selfChange, Uri uri) {
+                if (configUri.equals(uri)) {
+                    JSONObject config = SandboxConfigStorage.readExternalConfig(mContentResolver);
+                    if (config != null) {
+                        loadLockedPackages(config);
+                    }
+                } else {
+                    reloadSettings();
+                }
             }
         };
-        mContentResolver.registerContentObserver(
-                Settings.Secure.getUriFor(SandboxConfigStorage.SETTING_SANDBOX_CONFIG),
-                false, observer, UserHandle.USER_ALL);
+        mContentResolver.registerContentObserver(configUri, false, observer, UserHandle.USER_ALL);
         mContentResolver.registerContentObserver(
                 Settings.Secure.getUriFor(SETTING_LOCK_BEHAVIOR),
                 false, observer, UserHandle.USER_ALL);
@@ -66,7 +76,8 @@ public class AppLockRepository {
         mContentResolver.registerContentObserver(
                 Settings.Secure.getUriFor(SETTING_CHECK_RECENT_TASKS),
                 false, observer, UserHandle.USER_ALL);
-        reload();
+        reloadSettings();
+        loadLockedPackages(SandboxConfigStorage.readConfig(mContentResolver));
     }
 
     public int getLockBehavior() {
@@ -138,22 +149,53 @@ public class AppLockRepository {
 
     public boolean removeLockedApp(String packageName, int userId) {
         if (TextUtils.isEmpty(packageName)) return false;
-        boolean changed = mLockedPackages.remove(toKey(packageName, userId));
+        String key = toKey(packageName, userId);
+        boolean changed = mLockedPackages.remove(key);
+        if (changed) {
+            mNotifLockedPackages.remove(key);
+            scheduleSave();
+        }
+        return changed;
+    }
+
+    public boolean isNotificationLocked(String packageName, int userId) {
+        if (TextUtils.isEmpty(packageName)) return false;
+        String key = toKey(packageName, userId);
+        return mLockedPackages.contains(key) && mNotifLockedPackages.contains(key);
+    }
+
+    /** Only locked apps can lock their notifications. */
+    public boolean setNotificationLocked(String packageName, boolean locked, int userId) {
+        if (TextUtils.isEmpty(packageName)) return false;
+        String key = toKey(packageName, userId);
+        if (locked && !mLockedPackages.contains(key)) return false;
+        boolean changed = locked ? mNotifLockedPackages.add(key) : mNotifLockedPackages.remove(key);
         if (changed) {
             scheduleSave();
         }
         return changed;
     }
 
-    private void reload() {
+    public List<String> getNotificationLockedPackages(int userId) {
+        List<String> result = new ArrayList<>();
+        for (String key : mNotifLockedPackages) {
+            if (getUserId(key) == userId && mLockedPackages.contains(key)) {
+                result.add(getPackageName(key));
+            }
+        }
+        return result;
+    }
+
+    private void reloadSettings() {
         mLockBehavior = Settings.Secure.getIntForUser(mContentResolver,
                 SETTING_LOCK_BEHAVIOR, LOCK_BEHAVIOR_ON_LEAVE, UserHandle.USER_CURRENT);
         mLockTimeout = Settings.Secure.getIntForUser(mContentResolver,
                 SETTING_LOCK_TIMEOUT, 30, UserHandle.USER_CURRENT);
         mCheckRecentTasks = Settings.Secure.getIntForUser(mContentResolver,
                 SETTING_CHECK_RECENT_TASKS, 0, UserHandle.USER_CURRENT) == 1;
+    }
 
-        JSONObject config = SandboxConfigStorage.readConfig(mContentResolver);
+    private void loadLockedPackages(JSONObject config) {
         JSONArray arr = config.optJSONArray(KEY_LOCKED_PKGS);
         Set<String> newPkgs = new HashSet<>();
         if (arr != null) {
@@ -166,14 +208,33 @@ public class AppLockRepository {
         }
         mLockedPackages.removeIf(p -> !newPkgs.contains(p));
         mLockedPackages.addAll(newPkgs);
+
+        JSONArray notifArr = config.optJSONArray(KEY_NOTIF_LOCKED_PKGS);
+        // Configs from before the split always locked a locked app's notifications too.
+        Set<String> notifPkgs = notifArr == null ? new HashSet<>(newPkgs) : new HashSet<>();
+        if (notifArr != null) {
+            for (int i = 0; i < notifArr.length(); i++) {
+                String entry = notifArr.optString(i);
+                if (!TextUtils.isEmpty(entry)) {
+                    notifPkgs.add(entry.contains(":") ? entry : entry + ":0");
+                }
+            }
+        }
+        mNotifLockedPackages.removeIf(p -> !notifPkgs.contains(p));
+        mNotifLockedPackages.addAll(notifPkgs);
+        if (notifArr == null && !newPkgs.isEmpty()) {
+            scheduleSave();
+        }
     }
 
     private void scheduleSave() {
         mBgHandler.post(() -> {
             JSONArray arr = new JSONArray(mLockedPackages);
+            JSONArray notifArr = new JSONArray(mNotifLockedPackages);
             SandboxConfigStorage.updateConfig(mContentResolver, config -> {
                 try {
                     config.put(KEY_LOCKED_PKGS, arr);
+                    config.put(KEY_NOTIF_LOCKED_PKGS, notifArr);
                 } catch (JSONException ignored) {
                 }
             });

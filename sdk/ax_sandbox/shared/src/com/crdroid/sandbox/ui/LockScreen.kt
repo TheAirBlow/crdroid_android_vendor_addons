@@ -24,12 +24,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.Icons
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -52,6 +54,8 @@ import androidx.compose.ui.unit.sp
 import com.crdroid.sandbox.security.SandboxSecurityManager.BiometricType
 import com.crdroid.sandbox.security.SandboxSecurityManager.BiometricType.FACE
 import com.crdroid.sandbox.security.SandboxSecurityManager.BiometricType.NONE
+import com.crdroid.sandbox.security.SandboxSecurityManager.Companion.MAX_PIN_LENGTH
+import com.crdroid.sandbox.security.SandboxSecurityManager.Companion.MIN_PIN_LENGTH
 import com.crdroid.sandbox.shared.R
 import com.crdroid.sandbox.ui.BouncerPrompt
 import com.crdroid.sandbox.ui.PinInputDisplay
@@ -111,10 +115,19 @@ fun LockScreen(
 
     val shakeTranslation = if (isError.value) (sin(shakeOffset * 4 * PI.toFloat()) * 20f) else 0f
 
-    LaunchedEffect(enteredPin.value) {
-        if (enteredPin.value.length != 4) return@LaunchedEffect
+    // Submits explicitly, or as soon as a confirmation PIN reaches the length it must match.
+    val submitRequests = remember { mutableStateOf(0) }
+    val canSubmit = enteredPin.value.length >= MIN_PIN_LENGTH && !isError.value
+
+    LaunchedEffect(enteredPin.value, submitRequests.value) {
+        val pin = enteredPin.value
+        val autoSubmit = confirmPin != null && pin.length == confirmPin.length
+        if (pin.length < MIN_PIN_LENGTH || (!autoSubmit && submitRequests.value == 0)) {
+            return@LaunchedEffect
+        }
+        submitRequests.value = 0
         delay(100)
-        if (onPinEntered(enteredPin.value)) {
+        if (onPinEntered(pin)) {
             onUnlock()
             return@LaunchedEffect
         }
@@ -164,7 +177,7 @@ fun LockScreen(
 
                 PinInputDisplay(
                     pinLength = enteredPin.value.length,
-                    maxDigits = 4,
+                    maxDigits = maxOf(MIN_PIN_LENGTH, confirmPin?.length ?: enteredPin.value.length),
                     hasError = isError.value,
                     displayModifier = Modifier.graphicsLayer { translationX = shakeTranslation }
                 )
@@ -184,7 +197,7 @@ fun LockScreen(
                                     text = digit,
                                     scaling = buttonScaleAnimatables[buttonIndex].value,
                                     onButtonClick = {
-                                        if (enteredPin.value.length < 4 && !isError.value) {
+                                        if (enteredPin.value.length < MAX_PIN_LENGTH && !isError.value) {
                                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             enteredPin.value += digit
                                         }
@@ -212,7 +225,7 @@ fun LockScreen(
                             text = "0",
                             scaling = buttonScaleAnimatables[10].value,
                             onButtonClick = {
-                                if (enteredPin.value.length < 4 && !isError.value) {
+                                if (enteredPin.value.length < MAX_PIN_LENGTH && !isError.value) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     enteredPin.value += "0"
                                 }
@@ -233,6 +246,22 @@ fun LockScreen(
                                 }
                             )
                         }
+                    }
+                }
+
+                if (confirmPin == null) {
+                    Spacer(modifier = Modifier.height(32.dp))
+                    Button(
+                        onClick = { submitRequests.value++ },
+                        enabled = canSubmit,
+                        modifier = Modifier.widthIn(min = 200.dp).height(56.dp)
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (isSetup) R.string.action_continue else R.string.action_unlock
+                            ),
+                            style = MaterialTheme.typography.titleMedium
+                        )
                     }
                 }
 
