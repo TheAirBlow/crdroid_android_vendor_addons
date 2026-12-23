@@ -1,16 +1,22 @@
 package com.android.server.wm.sandbox.isolation;
 
+import android.app.ActivityManager;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.database.ContentObserver;
 import android.net.Uri;
 import android.os.Handler;
+import android.os.Process;
 import android.os.UserHandle;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.util.Slog;
+import android.util.SparseArray;
 
 import com.android.internal.os.BackgroundThread;
+import com.android.server.LocalServices;
+import com.android.server.net.NetworkPolicyManagerInternal;
 import com.android.server.wm.sandbox.SandboxConfigStorage;
 
 import org.json.JSONArray;
@@ -19,6 +25,7 @@ import org.json.JSONObject;
 
 import java.lang.NumberFormatException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -28,6 +35,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class SandboxIsolationRepository {
+    private static final String TAG = "AxSandbox.Isolation";
+
     public static final String KEY_SANDBOXED_PKGS = "sandboxed_pkgs";
     public static final String KEY_HIDEDEVOPTS_PKGS = "hidedevopts_pkgs";
     public static final String KEY_GID_RESTRICTIONS = "gid_restrictions";
@@ -41,6 +50,7 @@ public class SandboxIsolationRepository {
     private final Set<String> mHideDevOptsPackages = ConcurrentHashMap.newKeySet();
     private final Map<String, int[]> mGidRestrictions = new ConcurrentHashMap<>();
     private final Set<String> mDataIsolationPackages = ConcurrentHashMap.newKeySet();
+    private final Object mNetworkSyncLock = new Object();
 
     public SandboxIsolationRepository(Context context) {
         mContext = context;
@@ -52,13 +62,16 @@ public class SandboxIsolationRepository {
         ContentObserver observer = new ContentObserver(mBgHandler) {
             @Override
             public void onChange(boolean selfChange) {
-                loadConfig();
+                JSONObject config = SandboxConfigStorage.readExternalConfig(mContentResolver);
+                if (config != null) {
+                    loadConfig(config);
+                }
             }
         };
         mContentResolver.registerContentObserver(
                 Settings.Secure.getUriFor(SandboxConfigStorage.SETTING_SANDBOX_CONFIG),
                 false, observer, UserHandle.USER_ALL);
-        loadConfig();
+        loadConfig(SandboxConfigStorage.readConfig(mContentResolver));
     }
 
     public static String toKey(String packageName, int userId) {
@@ -142,12 +155,37 @@ public class SandboxIsolationRepository {
     public void setRestrictedGids(String packageName, int[] gids, int userId) {
         if (TextUtils.isEmpty(packageName)) return;
         String key = toKey(packageName, userId);
-        if (gids == null || gids.length == 0) {
-            mGidRestrictions.remove(key);
-        } else {
-            mGidRestrictions.put(key, gids);
-        }
+        int[] old = (gids == null || gids.length == 0)
+                ? mGidRestrictions.remove(key) : mGidRestrictions.put(key, gids);
+        if (sameGids(old, gids)) return;
+        mBgHandler.post(this::syncNetworkRestrictions);
         scheduleSave();
+        scheduleRestart(packageName, userId);
+    }
+
+    private static boolean sameGids(int[] a, int[] b) {
+        boolean aEmpty = a == null || a.length == 0;
+        boolean bEmpty = b == null || b.length == 0;
+        if (aEmpty || bEmpty) return aEmpty == bEmpty;
+        int[] sa = a.clone();
+        int[] sb = b.clone();
+        Arrays.sort(sa);
+        Arrays.sort(sb);
+        return Arrays.equals(sa, sb);
+    }
+
+    /** GIDs and data isolation are applied at process start, so restart the app's processes. */
+    private void scheduleRestart(String packageName, int userId) {
+        mBgHandler.post(() -> {
+            try {
+                int uid = mContext.getPackageManager()
+                        .getApplicationInfoAsUser(packageName, 0, userId).uid;
+                ActivityManager.getService().killUid(UserHandle.getAppId(uid), userId,
+                        "sandbox restrictions changed");
+            } catch (Exception e) {
+                Slog.w(TAG, "Failed to restart " + packageName + " for user " + userId, e);
+            }
+        });
     }
 
     public int[] getRestrictedGids(String packageName, int userId) {
@@ -166,12 +204,12 @@ public class SandboxIsolationRepository {
         boolean changed = enabled ? mDataIsolationPackages.add(key) : mDataIsolationPackages.remove(key);
         if (changed) {
             scheduleSave();
+            scheduleRestart(packageName, userId);
         }
         return changed;
     }
 
-    private void loadConfig() {
-        JSONObject config = SandboxConfigStorage.readConfig(mContentResolver);
+    private void loadConfig(JSONObject config) {
 
         Set<String> sandboxed = loadSet(config, KEY_SANDBOXED_PKGS);
         Set<String> devOpts = loadSet(config, KEY_HIDEDEVOPTS_PKGS);
@@ -187,6 +225,39 @@ public class SandboxIsolationRepository {
         mDataIsolationPackages.addAll(dataIso);
 
         loadGidRestrictions(config);
+        syncNetworkRestrictions();
+    }
+
+    public void syncNetworkRestrictions() {
+        NetworkPolicyManagerInternal npmi =
+                LocalServices.getService(NetworkPolicyManagerInternal.class);
+        if (npmi == null) return;
+        synchronized (mNetworkSyncLock) {
+            SparseArray<Set<String>> restrictedByUser = new SparseArray<>();
+            for (Map.Entry<String, int[]> entry : mGidRestrictions.entrySet()) {
+                int[] gids = entry.getValue();
+                if (gids == null) continue;
+                boolean blocksInet = false;
+                for (int gid : gids) {
+                    if (gid == Process.INET_GID) {
+                        blocksInet = true;
+                        break;
+                    }
+                }
+                if (!blocksInet) continue;
+                String key = entry.getKey();
+                String pkg = getPackageName(key);
+                if (TextUtils.isEmpty(pkg)) continue;
+                int userId = getUserId(key);
+                Set<String> pkgs = restrictedByUser.get(userId);
+                if (pkgs == null) {
+                    pkgs = new HashSet<>();
+                    restrictedByUser.put(userId, pkgs);
+                }
+                pkgs.add(pkg);
+            }
+            npmi.setSandboxNetworkRestrictedPackages(restrictedByUser);
+        }
     }
 
     private Set<String> loadSet(JSONObject config, String key) {

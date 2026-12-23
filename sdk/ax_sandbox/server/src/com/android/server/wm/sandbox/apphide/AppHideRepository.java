@@ -19,6 +19,7 @@ import org.json.JSONObject;
 
 import java.lang.NumberFormatException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -27,6 +28,25 @@ import java.util.concurrent.ConcurrentHashMap;
 public class AppHideRepository {
     private static final String KEY_HIDDEN_PKGS = "hidden_pkgs";
     private static final String KEY_LAUNCHER_HIDDEN_PKGS = "launcher_hidden_pkgs";
+    private static final String KEY_NOTIF_SHOWN_PKGS = "hidden_notif_shown_pkgs";
+    private static final String KEY_VISIBILITY_ALLOWLIST = "visibility_allowlist";
+
+    /**
+     * Packages that see hidden apps everywhere until the user changes the list. Play services
+     * and the Play Store verify every app that calls them, and microG builds take their place.
+     */
+    public static final List<String> DEFAULT_VISIBILITY_ALLOWLIST = List.of(
+            "com.google.android.gms",
+            "com.google.android.gsf",
+            "com.android.vending",
+            "app.revanced.android.gms",
+            "com.mgoogle.android.gms",
+            "com.google.android.webview",
+            "com.android.webview",
+            "com.android.providers.media.module",
+            "com.google.android.providers.media.module",
+            "com.android.providers.downloads"
+    );
 
     private final Context mContext;
     private final ContentResolver mContentResolver;
@@ -34,6 +54,9 @@ public class AppHideRepository {
 
     private final Set<String> mHiddenPackages = ConcurrentHashMap.newKeySet();
     private final Set<String> mLauncherHiddenPackages = ConcurrentHashMap.newKeySet();
+    private final Set<String> mNotifShownPackages = ConcurrentHashMap.newKeySet();
+    // Null while the defaults apply, so later changes to the defaults reach existing users.
+    private volatile Set<String> mVisibilityAllowlist;
 
     public AppHideRepository(Context context) {
         mContext = context;
@@ -45,13 +68,16 @@ public class AppHideRepository {
         ContentObserver observer = new ContentObserver(mBgHandler) {
             @Override
             public void onChange(boolean selfChange) {
-                loadConfig();
+                JSONObject config = SandboxConfigStorage.readExternalConfig(mContentResolver);
+                if (config != null) {
+                    loadConfig(config);
+                }
             }
         };
         mContentResolver.registerContentObserver(
                 Settings.Secure.getUriFor(SandboxConfigStorage.SETTING_SANDBOX_CONFIG),
                 false, observer, UserHandle.USER_ALL);
-        loadConfig();
+        loadConfig(SandboxConfigStorage.readConfig(mContentResolver));
     }
 
     public static String toKey(String packageName, int userId) {
@@ -89,6 +115,47 @@ public class AppHideRepository {
     public boolean isPackageHiddenFromLauncher(String packageName, int userId) {
         if (TextUtils.isEmpty(packageName)) return false;
         return mLauncherHiddenPackages.contains(toKey(packageName, userId));
+    }
+
+    public boolean isNotificationShownWhileHidden(String packageName, int userId) {
+        if (TextUtils.isEmpty(packageName)) return false;
+        return mNotifShownPackages.contains(toKey(packageName, userId));
+    }
+
+    public boolean setNotificationShownWhileHidden(String packageName, boolean shown, int userId) {
+        if (TextUtils.isEmpty(packageName)) return false;
+        String key = toKey(packageName, userId);
+        boolean changed = shown ? mNotifShownPackages.add(key) : mNotifShownPackages.remove(key);
+        if (changed) {
+            scheduleSave();
+        }
+        return changed;
+    }
+
+    public boolean isVisibilityAllowlisted(String packageName) {
+        if (TextUtils.isEmpty(packageName)) return false;
+        Set<String> allowlist = mVisibilityAllowlist;
+        return allowlist != null ? allowlist.contains(packageName)
+                : DEFAULT_VISIBILITY_ALLOWLIST.contains(packageName);
+    }
+
+    public List<String> getVisibilityAllowlist() {
+        Set<String> allowlist = mVisibilityAllowlist;
+        return new ArrayList<>(allowlist != null ? allowlist : DEFAULT_VISIBILITY_ALLOWLIST);
+    }
+
+    /** Replaces the allowlist; null restores the defaults. */
+    public void setVisibilityAllowlist(List<String> packageNames) {
+        if (packageNames == null) {
+            mVisibilityAllowlist = null;
+        } else {
+            Set<String> allowlist = new HashSet<>();
+            for (String pkg : packageNames) {
+                if (!TextUtils.isEmpty(pkg)) allowlist.add(pkg);
+            }
+            mVisibilityAllowlist = Collections.unmodifiableSet(allowlist);
+        }
+        scheduleSave();
     }
 
     public List<String> getHiddenPackages(int userId) {
@@ -139,15 +206,29 @@ public class AppHideRepository {
         return changed;
     }
 
-    private void loadConfig() {
-        JSONObject config = SandboxConfigStorage.readConfig(mContentResolver);
+    private void loadConfig(JSONObject config) {
         Set<String> hiddenPkgs = loadSet(config, KEY_HIDDEN_PKGS);
         Set<String> launcherHiddenPkgs = loadSet(config, KEY_LAUNCHER_HIDDEN_PKGS);
+        Set<String> notifShownPkgs = loadSet(config, KEY_NOTIF_SHOWN_PKGS);
 
         mHiddenPackages.removeIf(p -> !hiddenPkgs.contains(p));
         mHiddenPackages.addAll(hiddenPkgs);
         mLauncherHiddenPackages.removeIf(p -> !launcherHiddenPkgs.contains(p));
         mLauncherHiddenPackages.addAll(launcherHiddenPkgs);
+        mNotifShownPackages.removeIf(p -> !notifShownPkgs.contains(p));
+        mNotifShownPackages.addAll(notifShownPkgs);
+
+        JSONArray allowlistArr = config.optJSONArray(KEY_VISIBILITY_ALLOWLIST);
+        if (allowlistArr == null) {
+            mVisibilityAllowlist = null;
+        } else {
+            Set<String> allowlist = new HashSet<>();
+            for (int i = 0; i < allowlistArr.length(); i++) {
+                String pkg = allowlistArr.optString(i);
+                if (!TextUtils.isEmpty(pkg)) allowlist.add(pkg);
+            }
+            mVisibilityAllowlist = Collections.unmodifiableSet(allowlist);
+        }
     }
 
     private Set<String> loadSet(JSONObject config, String key) {
@@ -168,10 +249,18 @@ public class AppHideRepository {
         mBgHandler.post(() -> {
             JSONArray hiddenArr = new JSONArray(mHiddenPackages);
             JSONArray launcherHiddenArr = new JSONArray(mLauncherHiddenPackages);
+            JSONArray notifShownArr = new JSONArray(mNotifShownPackages);
+            Set<String> allowlist = mVisibilityAllowlist;
             SandboxConfigStorage.updateConfig(mContentResolver, config -> {
                 try {
                     config.put(KEY_HIDDEN_PKGS, hiddenArr);
                     config.put(KEY_LAUNCHER_HIDDEN_PKGS, launcherHiddenArr);
+                    config.put(KEY_NOTIF_SHOWN_PKGS, notifShownArr);
+                    if (allowlist != null) {
+                        config.put(KEY_VISIBILITY_ALLOWLIST, new JSONArray(allowlist));
+                    } else {
+                        config.remove(KEY_VISIBILITY_ALLOWLIST);
+                    }
                 } catch (JSONException ignored) {
                 }
             });

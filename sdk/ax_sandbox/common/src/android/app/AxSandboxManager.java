@@ -177,6 +177,87 @@ public class AxSandboxManager {
         }
     }
 
+    /** Whether a locked app's notifications are redacted until the app is unlocked. */
+    public boolean isNotificationLocked(@NonNull String packageName, int userId) {
+        try {
+            return getService().isSandboxNotificationLocked(packageName, userId);
+        } catch (RemoteException e) {
+            throw e.rethrowFromSystemServer();
+        }
+    }
+
+    public void setNotificationLocked(@NonNull String packageName, boolean locked, int userId) {
+        try {
+            getService().setSandboxNotificationLocked(packageName, locked, userId);
+        } catch (RemoteException e) {
+            throw e.rethrowFromSystemServer();
+        }
+    }
+
+    @NonNull
+    public List<String> getNotificationLockedPackages(int userId) {
+        try {
+            List<String> result = getService().getSandboxNotificationLockedPackages(userId);
+            return result != null ? result : Collections.emptyList();
+        } catch (RemoteException e) {
+            throw e.rethrowFromSystemServer();
+        }
+    }
+
+    /**
+     * Packages that see hidden apps everywhere. Other system apps only find a hidden app when
+     * they look it up by name, and user apps never find it.
+     */
+    @NonNull
+    public List<String> getVisibilityAllowlist() {
+        try {
+            List<String> result = getService().getSandboxVisibilityAllowlist();
+            return result != null ? result : Collections.emptyList();
+        } catch (RemoteException e) {
+            throw e.rethrowFromSystemServer();
+        }
+    }
+
+    /** Replaces the visibility allowlist; null restores the defaults. */
+    public void setVisibilityAllowlist(@Nullable List<String> packageNames) {
+        try {
+            getService().setSandboxVisibilityAllowlist(packageNames);
+        } catch (RemoteException e) {
+            throw e.rethrowFromSystemServer();
+        }
+    }
+
+    @NonNull
+    public List<String> getDefaultVisibilityAllowlist() {
+        try {
+            List<String> result = getService().getSandboxDefaultVisibilityAllowlist();
+            return result != null ? result : Collections.emptyList();
+        } catch (RemoteException e) {
+            throw e.rethrowFromSystemServer();
+        }
+    }
+
+    /**
+     * Whether a hidden package's notifications stay in the shade instead of going to the
+     * Sandbox inbox.
+     */
+    public boolean isNotificationShownWhileHidden(@NonNull String packageName, int userId) {
+        try {
+            return getService().isSandboxNotificationShownWhileHidden(packageName, userId);
+        } catch (RemoteException e) {
+            throw e.rethrowFromSystemServer();
+        }
+    }
+
+    public void setNotificationShownWhileHidden(@NonNull String packageName, boolean shown,
+            int userId) {
+        try {
+            getService().setSandboxNotificationShownWhileHidden(packageName, shown, userId);
+        } catch (RemoteException e) {
+            throw e.rethrowFromSystemServer();
+        }
+    }
+
     /** @hide */
     @NonNull
     public List<String> getLockedPackages(int userId) {

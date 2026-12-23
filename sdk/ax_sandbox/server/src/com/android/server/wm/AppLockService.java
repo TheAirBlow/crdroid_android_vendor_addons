@@ -24,6 +24,7 @@ import android.os.RemoteException;
 import android.os.SystemClock;
 import android.os.UserHandle;
 import android.text.TextUtils;
+import android.util.Slog;
 
 import com.android.internal.app.IAppLockStateListener;
 import com.android.internal.app.IAppSessionListener;
@@ -37,8 +38,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.IntPredicate;
 
 public class AppLockService {
+    private static final String TAG = "AxSandbox.AppLock";
+
     public static final String SANDBOX_PACKAGE = "com.android.axion.sandbox";
     public static final String APPLOCKER_PACKAGE = "com.android.applocker";
     private static final String APPLOCKER_ACTIVITY = "com.android.applocker.AuthenticateActivity";
@@ -88,7 +92,7 @@ public class AppLockService {
     private int mRequestCode;
     private int mCurrentUserId = 0;
     private boolean mKeyguardDone = true;
-    private String mLastFocusedAppKey = null;
+    private volatile String mLastFocusedAppKey = null;
     private int mLastFocusedTaskId = INVALID_TASK_ID;
 
     public static final int CONFIRM_REQUEST_CODE = 0x0A584C4B;
@@ -175,6 +179,23 @@ public class AppLockService {
         return mRepository.getLockedPackages(userId);
     }
 
+    /** Whether the app's notifications are redacted while the app is locked. */
+    public boolean isNotificationLocked(String packageName, int userId) {
+        return !BLACKLISTED_PACKAGES.contains(packageName)
+                && mRepository.isNotificationLocked(packageName, userId);
+    }
+
+    public void setNotificationLocked(String packageName, boolean locked, int userId) {
+        if (mRepository.setNotificationLocked(packageName, locked, userId)) {
+            // Lock state listeners such as SystemUI re-read the notification lock on any change.
+            notifyAppLockStateChanged(packageName, mRepository.isAppLocked(packageName, userId));
+        }
+    }
+
+    public List<String> getNotificationLockedPackages(int userId) {
+        return mRepository.getNotificationLockedPackages(userId);
+    }
+
     public List<String> getLockablePackages(int userId) {
         List<String> result = new ArrayList<>();
         LauncherApps launcherApps = getLauncherApps();
@@ -245,8 +266,13 @@ public class AppLockService {
 
     public void unlockApp(String packageName, int userId) {
         if (TextUtils.isEmpty(packageName)) return;
+        boolean wasUnlocked = mUnlockedApps.contains(sessionKey(userId, packageName));
         markSessionUnlocked(packageName, userId);
         clearPendingUnlock(packageName, userId);
+        // Listeners may still think the session is locked, e.g. SystemUI after the keyguard.
+        if (wasUnlocked) {
+            notifyAppSessionChanged(packageName, userId, true);
+        }
     }
 
     public void promptUnlock(String packageName, int userId) {
@@ -260,11 +286,15 @@ public class AppLockService {
 
         long identity = Binder.clearCallingIdentity();
         try {
-            mAtms.getActivityStartController()
+            ensureResolveInfo(userId);
+            int res = mAtms.getActivityStartController()
                     .obtainStarter(intent, "promptUnlock->AxSandbox")
                     .setCallingUid(0)
                     .setActivityInfo(mSandboxResolveInfo != null ? mSandboxResolveInfo.activityInfo : null)
                     .execute();
+            if (!ActivityManager.isStartResultSuccessful(res)) {
+                Slog.w(TAG, "Failed to start unlock prompt for " + packageName + ": " + res);
+            }
         } finally {
             Binder.restoreCallingIdentity(identity);
         }
@@ -404,17 +434,22 @@ public class AppLockService {
                             ? target.intent.getComponent().flattenToString() : "");
             intent.putExtra("app_label", resolveAppLabel(target.packageName, target.mUserId));
 
-            mAtms.getActivityStartController()
+            int res = mAtms.getActivityStartController()
                     .obtainStarter(intent, reason)
                     .setCallingUid(0)
                     .setResultTo(target.token)
                     .setRequestCode(mRequestCode)
                     .setActivityInfo(mSandboxResolveInfo != null ? mSandboxResolveInfo.activityInfo : null)
                     .execute();
+            // A failed start would leave the target hidden with no prompt over it.
+            if (!ActivityManager.isStartResultSuccessful(res)) {
+                throw new IllegalStateException("unlock prompt start failed: " + res);
+            }
 
             hideBlockedTarget(target);
             return true;
         } catch (Exception e) {
+            Slog.w(TAG, "Failed to start unlock prompt for " + target.packageName, e);
             lockSession(target.packageName, target.mUserId);
             if (!target.finishing) {
                 target.finishIfPossible("applock-prompt-failed", false);
@@ -475,10 +510,7 @@ public class AppLockService {
 
         int currMode = task.getWindowingMode();
         if (!WindowConfiguration.isFloating(prevMode) && WindowConfiguration.isFloating(currMode) && task.isVisible()) {
-            ActivityRecord r = task.topRunningActivityLocked();
-            if (isAppLocked(r)) {
-                markSessionUnlocked(r.packageName, r.mUserId);
-            }
+            lockTopApp(task, "onWindowingModeChanged");
             return;
         }
         if (!mUnlockedApps.isEmpty()) {
@@ -661,11 +693,10 @@ public class AppLockService {
         return false;
     }
 
+    // Uses the focus tracked by onAppFocusChanged: this runs for SystemUI and NMS binder calls,
+    // which must not wait on the WM global lock.
     private boolean isActiveTopApp(String packageName, int userId) {
-        synchronized (mAtms.mGlobalLock) {
-            ActivityRecord top = mAtms.mRootWindowContainer.getTopResumedActivity();
-            return top != null && top.mUserId == userId && TextUtils.equals(top.packageName, packageName);
-        }
+        return sessionKey(userId, packageName).equals(mLastFocusedAppKey);
     }
 
     private void markSessionUnlocked(String packageName, int userId) {
@@ -841,37 +872,32 @@ public class AppLockService {
     }
 
     private void lockVisibleMultiWindowApps(DisplayContent dc) {
-        if (dc == null) {
-            dc = mAtms.mWindowManager.getDefaultDisplayContentLocked();
-        }
-        if (dc == null) return;
-        dc.getDefaultTaskDisplayArea().forAllTasks(task -> {
-            if (task.isLeafTask()
-                    && (WindowConfiguration.inMultiWindowMode(task.getWindowingMode())
-                            || WindowConfiguration.isFloating(task.getWindowingMode()))
-                    && task.isVisible()) {
-                ActivityRecord r = task.topRunningActivityLocked();
-                if (isAppLocked(r)) {
-                    markSessionUnlocked(r.packageName, r.mUserId);
-                }
-            }
-        });
+        lockVisibleApps(dc, mode -> WindowConfiguration.inMultiWindowMode(mode)
+                || WindowConfiguration.isFloating(mode), "lockVisibleMultiWindowApps");
     }
 
     private void lockVisibleFullscreenApps(DisplayContent dc) {
+        lockVisibleApps(dc, mode -> mode == WindowConfiguration.WINDOWING_MODE_FULLSCREEN,
+                "lockVisibleFullscreenApps");
+    }
+
+    /** Puts the unlock prompt over every visible task whose top app is still locked. */
+    private void lockVisibleApps(DisplayContent dc, IntPredicate windowingMode, String reason) {
         if (dc == null) {
             dc = mAtms.mWindowManager.getDefaultDisplayContentLocked();
         }
         if (dc == null) return;
+        // Collect first: starting the prompt changes the hierarchy being iterated.
+        final List<Task> tasks = new ArrayList<>();
         dc.getDefaultTaskDisplayArea().forAllTasks(task -> {
-            if (task.isLeafTask() && task.getWindowingMode() == WindowConfiguration.WINDOWING_MODE_FULLSCREEN
+            if (task.isLeafTask() && windowingMode.test(task.getWindowingMode())
                     && task.isVisible()) {
-                ActivityRecord r = task.topRunningActivityLocked();
-                if (isAppLocked(r)) {
-                    markSessionUnlocked(r.packageName, r.mUserId);
-                }
+                tasks.add(task);
             }
         });
+        for (Task task : tasks) {
+            lockTopApp(task, reason);
+        }
     }
 
     private void ensureResolveInfo(int userId) {

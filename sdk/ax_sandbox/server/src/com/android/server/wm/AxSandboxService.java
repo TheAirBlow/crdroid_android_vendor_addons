@@ -1,19 +1,28 @@
 package com.android.server.wm;
 
 import android.app.ActivityManager;
+import android.app.ActivityManagerInternal;
+import android.app.Notification;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.content.pm.PackageManagerInternal;
 import android.net.Uri;
+import android.os.Binder;
+import android.os.Process;
 import android.os.UserHandle;
+import android.os.UserManager;
 
 import com.android.internal.app.HiddenNotificationInfo;
 import com.android.internal.app.IAppLockStateListener;
 import com.android.internal.app.IAppSessionListener;
 import com.android.internal.app.IHiddenNotificationListener;
+import com.android.server.LocalServices;
 import com.android.server.SystemService;
+import com.android.server.pm.pkg.AndroidPackage;
 import com.android.server.wm.ActivityRecord;
 import com.android.server.wm.ActivityTaskManagerService;
 import com.android.server.wm.Task;
@@ -59,21 +68,28 @@ public final class AxSandboxService extends SystemService {
             String packageName = data.getSchemeSpecificPart();
             if (packageName == null) return;
 
-            int uid = intent.getIntExtra(Intent.EXTRA_UID, -1);
-            int userId = uid >= 0 ? UserHandle.getUserId(uid) : 0;
             boolean removedForAll = intent.getBooleanExtra(Intent.EXTRA_REMOVED_FOR_ALL_USERS, false);
-
-            mAppLockService.cleanupPackage(packageName, userId);
-            mAppHideService.setPackageHidden(packageName, false, userId);
-            mIsolationService.removeSandboxedPackage(packageName, userId);
-            if (removedForAll || userId == 0) {
-                mAppLockService.cleanupPackage(packageName, 999);
-                mAppHideService.setPackageHidden(packageName, false, 999);
-                mIsolationService.removeSandboxedPackage(packageName, 999);
+            if (removedForAll) {
+                UserManager um = mContext.getSystemService(UserManager.class);
+                for (UserHandle user : um.getUserHandles(false /* excludeDying */)) {
+                    cleanupPackage(packageName, user.getIdentifier());
+                }
+            } else {
+                cleanupPackage(packageName, getSendingUserId());
             }
-            mAppHideService.clearNotificationsForPackage(packageName);
         }
     };
+
+    private void cleanupPackage(String packageName, int userId) {
+        mAppLockService.cleanupPackage(packageName, userId);
+        mAppHideService.setPackageHidden(packageName, false, userId);
+        mAppHideService.setNotificationShownWhileHidden(packageName, false, userId);
+        mAppHideService.setPackageHiddenFromLauncher(packageName, false, userId);
+        mIsolationService.removeSandboxedPackage(packageName, userId);
+        mIsolationService.setRestrictedGids(packageName, null, userId);
+        mIsolationService.setSandboxDataIsolationEnabled(packageName, false, userId);
+        mAppHideService.clearNotificationsForPackage(packageName, userId);
+    }
 
     private static volatile AxSandboxService sInstance;
 
@@ -96,7 +112,7 @@ public final class AxSandboxService extends SystemService {
         mIsolationRepository = new SandboxIsolationRepository(mContext);
         mSpoofRepository = new SettingsSpoofRepository(mContext);
 
-        HiddenNotificationController notifController = new HiddenNotificationController();
+        HiddenNotificationController notifController = new HiddenNotificationController(mContext);
         mAppHideService = new AppHideService(mContext, mAppHideRepository, notifController);
         mAppLockService = new AppLockService(mContext, mAtms, mAppLockRepository);
         mIsolationService = new SandboxIsolationService(mIsolationRepository);
@@ -129,6 +145,44 @@ public final class AxSandboxService extends SystemService {
         }
     }
 
+    /**
+     * Throws unless the binder caller may manage or read sandbox state: the system and root
+     * uids, or a platform-signed package such as SystemUI, Launcher3 and Sandbox.
+     */
+    public void enforceCallerAllowed(String what) {
+        final int callingUid = Binder.getCallingUid();
+        if (isPlatformCaller(callingUid)) return;
+        throw new SecurityException("uid " + callingUid + " may not call " + what);
+    }
+
+    private boolean isPlatformCaller(int uid) {
+        final int appId = UserHandle.getAppId(uid);
+        if (appId == Process.SYSTEM_UID || appId == Process.ROOT_UID) return true;
+        final long token = Binder.clearCallingIdentity();
+        try {
+            return mContext.getPackageManager().checkSignatures(uid, Process.SYSTEM_UID)
+                    == PackageManager.SIGNATURE_MATCH;
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    /**
+     * Whether a caller is part of the system image (system, root, shell, or a system or
+     * updated system app such as Play services). Hidden apps stay visible to these callers,
+     * since hiding is meant for user-installed apps and breaking the platform's own services
+     * breaks the hidden app too.
+     */
+    public static boolean isSystemImageCaller(int uid) {
+        if (uid < 0) return false;
+        final int appId = UserHandle.getAppId(uid);
+        if (appId < Process.FIRST_APPLICATION_UID) return true;
+        final PackageManagerInternal pmi = LocalServices.getService(PackageManagerInternal.class);
+        if (pmi == null) return false;
+        final AndroidPackage pkg = pmi.getPackage(uid);
+        return pkg != null && pmi.isSystemPackage(pkg.getPackageName());
+    }
+
     public boolean isAppLocked(String packageName, int userId) {
         return mAppLockService.isAppLocked(packageName, userId);
     }
@@ -147,6 +201,18 @@ public final class AxSandboxService extends SystemService {
 
     public boolean hasAppLock(String packageName, int userId) {
         return mAppLockService.hasAppLock(packageName, userId);
+    }
+
+    public boolean isNotificationLocked(String packageName, int userId) {
+        return mAppLockService.isNotificationLocked(packageName, userId);
+    }
+
+    public void setNotificationLocked(String packageName, boolean locked, int userId) {
+        mAppLockService.setNotificationLocked(packageName, locked, userId);
+    }
+
+    public List<String> getNotificationLockedPackages(int userId) {
+        return mAppLockService.getNotificationLockedPackages(userId);
     }
 
     public void addLockedApp(String packageName, int userId) {
@@ -271,6 +337,93 @@ public final class AxSandboxService extends SystemService {
 
     public List<String> getHiddenFromLauncherPackages(int userId) {
         return mAppHideService.getHiddenFromLauncherPackages(userId);
+    }
+
+    public boolean isNotificationShownWhileHidden(String packageName, int userId) {
+        return mAppHideService.isNotificationShownWhileHidden(packageName, userId);
+    }
+
+    public void setNotificationShownWhileHidden(String packageName, boolean shown, int userId) {
+        mAppHideService.setNotificationShownWhileHidden(packageName, shown, userId);
+    }
+
+    public boolean shouldRedirectNotifications(String packageName, int userId) {
+        return mAppHideService.shouldRedirectNotifications(packageName, userId);
+    }
+
+    /** Removes a package's inbox entries when it cancels all its notifications. */
+    public void clearHiddenNotificationsForPackage(String packageName, int userId) {
+        mAppHideService.clearNotificationsForPackage(packageName, userId);
+    }
+
+    /** Builds the inbox entry for a redirected notification, or null to drop it. */
+    public static HiddenNotificationInfo buildHiddenNotificationInfo(String key,
+            String packageName, Notification notification, int userId) {
+        return HiddenNotificationController.buildInfo(key, packageName, notification, userId);
+    }
+
+    /** Packages that always see hidden apps, whatever the allowlist says. */
+    private static final Set<String> BUILT_IN_VISIBILITY_ALLOWLIST = Set.of(
+            "android",
+            "com.android.systemui",
+            SANDBOX_PACKAGE,
+            AppLockService.APPLOCKER_PACKAGE
+    );
+
+    /**
+     * Whether a package sees hidden apps everywhere. Other system apps can still open a hidden
+     * app by name, e.g. Settings showing its app info, but don't see it in lists.
+     */
+    public boolean isVisibilityAllowlisted(String packageName) {
+        return BUILT_IN_VISIBILITY_ALLOWLIST.contains(packageName)
+                || mAppHideService.isVisibilityAllowlisted(packageName);
+    }
+
+    public List<String> getVisibilityAllowlist() {
+        return mAppHideService.getVisibilityAllowlist();
+    }
+
+    /** Replaces the user-editable allowlist; null restores the defaults. */
+    public void setVisibilityAllowlist(List<String> packageNames) {
+        mAppHideService.setVisibilityAllowlist(packageNames);
+    }
+
+    public List<String> getDefaultVisibilityAllowlist() {
+        return AppHideRepository.DEFAULT_VISIBILITY_ALLOWLIST;
+    }
+
+    /**
+     * Whether a binder caller sees hidden apps in lists such as usage stats. Apps sharing the
+     * system uid, like Settings, are told apart by their process.
+     */
+    public boolean isFullVisibilityCaller(int uid, int pid) {
+        if (uid < 0) return false;
+        final int appId = UserHandle.getAppId(uid);
+        if (appId == Process.ROOT_UID) return true;
+        if (appId == Process.SYSTEM_UID) {
+            if (pid == Process.myPid()) return true;
+            final ActivityManagerInternal ami =
+                    LocalServices.getService(ActivityManagerInternal.class);
+            final String processPackage = ami != null ? ami.getPackageNameByPid(pid) : null;
+            return processPackage == null || isVisibilityAllowlisted(processPackage);
+        }
+        if (appId < Process.FIRST_APPLICATION_UID) return true;
+        final long token = Binder.clearCallingIdentity();
+        try {
+            final String[] packages = mContext.getPackageManager().getPackagesForUid(uid);
+            if (packages == null) return false;
+            for (String pkg : packages) {
+                if (isVisibilityAllowlisted(pkg)) return true;
+            }
+            return false;
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    /** Whether a hidden package should be left out of lists shown to this binder caller. */
+    public boolean isHiddenFromCallerLists(String packageName, int userId, int uid, int pid) {
+        return isPackageHidden(packageName, userId) && !isFullVisibilityCaller(uid, pid);
     }
 
     public void registerHiddenNotificationListener(IHiddenNotificationListener listener) {

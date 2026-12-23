@@ -31,7 +31,7 @@ public class AppHideService {
         mRepository = repository;
         mNotificationController = notificationController;
         if (mNotificationController != null) {
-            mNotificationController.setPackageHiddenChecker((pkg) -> mRepository.isPackageHidden(pkg, 0));
+            mNotificationController.setPackageHiddenChecker(mRepository::isPackageHidden);
         }
         sInstance = this;
     }
@@ -53,7 +53,39 @@ public class AppHideService {
 
     public void setPackageHidden(String packageName, boolean hidden, int userId) {
         if (hidden && !isPackageLockable(packageName, userId)) return;
-        mRepository.setPackageHidden(packageName, hidden, userId);
+        if (mRepository.setPackageHidden(packageName, hidden, userId) && !hidden) {
+            clearNotificationsForPackage(packageName, userId);
+        }
+    }
+
+    /**
+     * Whether a hidden package's notifications stay in the shade instead of being
+     * redirected to the Sandbox inbox.
+     */
+    public boolean isNotificationShownWhileHidden(String packageName, int userId) {
+        return mRepository.isNotificationShownWhileHidden(packageName, userId);
+    }
+
+    public void setNotificationShownWhileHidden(String packageName, boolean shown, int userId) {
+        mRepository.setNotificationShownWhileHidden(packageName, shown, userId);
+    }
+
+    public boolean isVisibilityAllowlisted(String packageName) {
+        return mRepository.isVisibilityAllowlisted(packageName);
+    }
+
+    public List<String> getVisibilityAllowlist() {
+        return mRepository.getVisibilityAllowlist();
+    }
+
+    public void setVisibilityAllowlist(List<String> packageNames) {
+        mRepository.setVisibilityAllowlist(packageNames);
+    }
+
+    /** Whether NMS should redirect this package's notifications to the Sandbox inbox. */
+    public boolean shouldRedirectNotifications(String packageName, int userId) {
+        return mRepository.isPackageHidden(packageName, userId)
+                && !mRepository.isNotificationShownWhileHidden(packageName, userId);
     }
 
     public void setPackageHiddenFromLauncher(String packageName, boolean hidden, int userId) {
@@ -89,8 +121,10 @@ public class AppHideService {
         if (mNotificationController != null) mNotificationController.onHiddenNotificationRemoved(key);
     }
 
-    public void clearNotificationsForPackage(String packageName) {
-        if (mNotificationController != null) mNotificationController.clearNotificationsForPackage(packageName);
+    public void clearNotificationsForPackage(String packageName, int userId) {
+        if (mNotificationController != null) {
+            mNotificationController.clearNotificationsForPackage(packageName, userId);
+        }
     }
 
     public boolean isPackageLockable(String packageName, int userId) {
